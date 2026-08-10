@@ -1,0 +1,9 @@
+# deny-all: 세션 로그(projects/, history.jsonl), 자격증명, 캐시 유출 방지
+*
+
+!.gitignore
+
+# commands 디렉터리만 열고, 그 안에서도 obsidian-log.md 하나만 추적
+!commands/
+commands/*
+!commands/obsidian-log.md
