@@ -23,11 +23,14 @@ allowed-tools: Bash(python3:*), Bash(ls:*), Bash(mkdir:*), Read, Write, Glob
 - **저장 폴더**: `agent-work/daily/`
 - **파일명 형식**: `YYYY-MM-DD (Claude 작업 로그).md`
 - **주간 요약 형식**: `YYYY-WXX 주간 Claude 요약.md`
-- **세션 데이터 경로**: `~/.claude/projects/*/sessions-index.json`
+- **세션 데이터 경로**: `~/.claude/projects/*/*.jsonl`
+- **타임존**: 모든 날짜/시각은 KST(UTC+9). JSONL 타임스탬프는 UTC이므로 변환 필요
 
 ## Behavioral Flow
 
 ### Phase 1: 인자 파싱 및 대상 날짜 결정
+
+**대상 날짜는 KST 기준으로 결정한다.** JSONL 타임스탬프는 UTC이므로 Phase 2에서 변환 후 비교한다.
 
 1. 사용자 입력에서 옵션 파싱:
    - 인자 없음 → 어제 날짜
@@ -36,119 +39,127 @@ allowed-tools: Bash(python3:*), Bash(ls:*), Bash(mkdir:*), Read, Write, Glob
    - `--week` → 이번 주 월~일
    - `--project 프로젝트명` → projectPath/cwd에 해당 문자열 포함 세션만 필터
 
-### Phase 2: 세션 데이터 수집 (듀얼 소스)
+### Phase 2: 세션 데이터 수집 (JSONL 단일 소스)
 
-**중요**: `sessions-index.json`은 최근 세션을 포함하지 않을 수 있다. 반드시 JSONL 파일 직접 스캔을 병행해야 한다.
+**`sessions-index.json`은 사용하지 않는다.** 실측 결과 현재 JSONL 세션 178개 중 인덱스에 등록된 것이 0개다(인덱스는 과거 세션만 보관). 제목은 인덱스의 `summary`가 아니라 JSONL의 `aiTitle`에서 얻는다.
 
-#### 방법 1: JSONL 파일 직접 스캔 (기본, 항상 실행)
+Bash에서 python3 인라인 스크립트로 모든 JSONL을 **한 번만** 읽어 메타데이터·제목·사용자 발화를 동시에 추출한다.
 
-Bash에서 python3 인라인 스크립트로 모든 JSONL 파일의 첫 번째 사용자 메시지에서 날짜와 메타데이터를 추출한다.
+#### 반드시 지킬 규칙
+
+- **날짜(KST)**: 타임스탬프는 UTC(`...Z`). `[:10]`으로 자르면 안 된다. KST(UTC+9)로 변환 후 날짜를 비교한다. 안 그러면 새벽 0~9시 KST 세션이 전날로 분류된다.
+- **제목**: `type: "ai-title"` 레코드의 `aiTitle` 필드가 진짜 제목(약 78% 존재). **`slug`는 쓰지 않는다** — 첫 user 레코드에 없고, 있어도 `melodic-pondering-ullman` 같은 랜덤 코드네임이다. `aiTitle`이 없으면 첫 실제 프롬프트로 대체한다.
+- **발화 수**: `type: "user"` 레코드에는 tool_result가 섞여 있다(표본 90개 중 86개가 tool_result). `content` 안에 `type: "text"` 블록이 있는 것만 사용자 발화로 센다.
+- **노이즈 제거**: 시스템이 끼워넣은 태그 블록(`<local-command-caveat>`, `<command-name>`, `<local-command-stdout>`, `<system-reminder>`, `<ide_selection>` …)을 정규식으로 통째 제거하고 **남은 실제 발화만** 쓴다. 프리픽스 목록 방식은 새 태그가 생길 때마다 뚫리므로 쓰지 않는다. 태그만 있고 남는 게 없으면 그 메시지는 발화로 세지 않는다.
+- **서브에이전트 제외**: `isSidechain: true` 레코드는 사용자 발화가 아니다.
+- **예외 처리**: 깨진 줄 하나로 세션 전체를 버리지 않는다. 줄 단위로만 건너뛰고, 읽기 실패한 파일 수는 `unreadable`로 보고한다.
 
 ```python
-import json, glob, os
+import json, glob, os, re
+from datetime import datetime, timedelta, timezone
 
-target_dates = ["YYYY-MM-DD"]  # Phase 1에서 결정
-project_filter = None  # --project 옵션
+KST = timezone(timedelta(hours=9))
 
-projects_dir = os.path.expanduser("~/.claude/projects")
-results = []
+# <local-command-caveat>, <command-name>, <local-command-stdout>, <system-reminder>,
+# <ide_selection> 등 시스템이 끼워넣은 태그 블록을 통째로 제거한다.
+# 프리픽스 목록을 늘리는 대신 태그 자체를 지우므로 새 태그가 생겨도 자동 대응된다.
+TAG_BLOCK = re.compile(r"<([a-z][a-z0-9_-]*)>.*?</\1>", re.S)
 
-for jsonl_path in glob.glob(os.path.join(projects_dir, "*", "*.jsonl")):
+target_dates = ["YYYY-MM-DD"]   # Phase 1에서 결정 (KST 기준)
+project_filter = None           # --project 옵션
+
+def kst(ts):
+    return datetime.fromisoformat(ts.replace("Z", "+00:00")).astimezone(KST)
+
+def clean(text):
+    """태그 블록 제거 후 남은 실제 사용자 발화. 남는 게 없으면 빈 문자열."""
+    return TAG_BLOCK.sub("", text).strip()
+
+results, failed = [], 0
+for path in glob.glob(os.path.expanduser("~/.claude/projects/*/*.jsonl")):
+    first = last = ai_title = None
+    prompts = []
     try:
-        with open(jsonl_path) as f:
-            first_user = None
-            last_msg = None
-            user_count = 0
+        with open(path) as f:
             for line in f:
-                obj = json.loads(line)
-                if obj.get("type") == "user" and not obj.get("isMeta"):
-                    if first_user is None:
-                        first_user = obj
-                    last_msg = obj
-                    user_count += 1
-
-            if first_user:
-                ts = first_user.get("timestamp", "")[:10]
-                if ts in target_dates:
-                    cwd = first_user.get("cwd", "")
-                    proj = cwd.split("/")[-1] if cwd else ""
-                    if project_filter is None or project_filter in cwd:
-                        content = first_user.get("message", {}).get("content", "")
-                        if isinstance(content, list):
-                            content = str(content[0].get("text", ""))[:100] if content else ""
-                        elif isinstance(content, str):
-                            content = content[:100]
-                        results.append({
-                            "jsonl_path": jsonl_path,
-                            "sessionId": first_user.get("sessionId"),
-                            "date": ts,
-                            "created": first_user.get("timestamp"),
-                            "modified": last_msg.get("timestamp") if last_msg else None,
-                            "cwd": cwd,
-                            "project": proj,
-                            "gitBranch": first_user.get("gitBranch", ""),
-                            "slug": first_user.get("slug", ""),
-                            "firstPrompt": content,
-                            "messageCount": user_count
-                        })
-    except:
+                try:
+                    obj = json.loads(line)
+                except json.JSONDecodeError:
+                    continue                                   # 줄 단위로만 건너뜀
+                if obj.get("aiTitle") and ai_title is None:
+                    ai_title = obj["aiTitle"]
+                if obj.get("type") != "user" or obj.get("isMeta") or obj.get("isSidechain"):
+                    continue
+                content = obj.get("message", {}).get("content", "")
+                if isinstance(content, list):
+                    content = next((i.get("text", "") for i in content
+                                    if isinstance(i, dict) and i.get("type") == "text"), "")
+                if not isinstance(content, str):
+                    continue                                   # tool_result 등 제외
+                body = clean(content)
+                if not body:
+                    continue                                   # 시스템 태그뿐인 메시지 제외
+                if first is None:
+                    first = obj
+                last = obj
+                prompts.append(body[:200])
+    except OSError:
+        failed += 1
         continue
 
-results.sort(key=lambda x: x["created"])
-print(json.dumps(results, ensure_ascii=False, indent=2))
+    if not first:
+        continue
+    start = kst(first["timestamp"])
+    if start.strftime("%Y-%m-%d") not in target_dates:
+        continue
+    cwd = first.get("cwd", "")
+    if project_filter and project_filter not in cwd:
+        continue
+    end = kst(last["timestamp"])
+
+    results.append({
+        "jsonl_path": path,
+        "sessionId": first.get("sessionId"),
+        "date": start.strftime("%Y-%m-%d"),
+        "startKST": start.strftime("%H:%M"),
+        "endKST": end.strftime("%H:%M"),
+        # --resume으로 며칠 뒤 이어붙인 세션은 소요 시간이 무의미하다 → None 처리
+        "durationMin": (round((end - start).total_seconds() / 60)
+                        if end.date() == start.date() else None),
+        "resumedLater": end.date() != start.date(),
+        "endDate": end.strftime("%Y-%m-%d"),
+        "cwd": cwd,
+        "project": cwd.split("/")[-1],
+        "gitBranch": first.get("gitBranch", ""),
+        "aiTitle": ai_title,                  # 영어가 많음 → 노트에는 한국어로 재작성
+        "firstPrompt": prompts[0][:100],
+        "promptCount": len(prompts),          # 실제 사용자 발화 수
+        "prompts": prompts,
+    })
+
+results.sort(key=lambda x: (x["date"], x["startKST"]))
+print(json.dumps({"sessions": results, "unreadable": failed}, ensure_ascii=False, indent=2))
 ```
-
-#### 방법 2: sessions-index.json 보강 (인덱스에 summary가 있는 경우)
-
-인덱스에 해당 세션의 `summary` 필드가 있으면 세션 요약 제목으로 활용한다. 인덱스에 없는 세션은 JSONL의 `slug`를 제목 대체로 사용한다.
 
 ### Phase 3: 세션 내용 분석 (핵심 파싱)
 
 필터링된 각 세션에 대해:
 
-1. **기본 메타데이터** (Phase 2에서 수집됨):
+1. **기본 메타데이터** (Phase 2에서 수집 완료):
    - `sessionId` → 세션 식별자
-   - `firstPrompt` → 첫 사용자 요청
-   - `messageCount` → 사용자 메시지 수
-   - `created`/`modified` → 시작/종료 시각, 소요 시간 계산
+   - `aiTitle` → 세션 제목. **영어인 경우가 많으므로 그대로 쓰지 말고 노트에는 한국어 제목으로 재작성한다.** `null`이면 `firstPrompt`와 `prompts`를 근거로 제목을 직접 만든다
+   - `firstPrompt` → 첫 실제 요청 (시스템 노이즈 제거됨)
+   - `promptCount` → 사용자 발화 수 (tool_result 제외한 실제 요청 횟수)
+   - `startKST`/`endKST`/`durationMin` → 시작·종료 시각(KST)과 소요 시간
+   - `resumedLater` → `true`면 `claude --resume`으로 다른 날 이어붙인 세션. `durationMin`이 `null`이므로 "소요 시간" 줄 대신 `(N일 후 이어서 작업, ~ MM-DD)` 로 표기한다
    - `gitBranch` → 작업 브랜치
    - `cwd`/`project` → 프로젝트 경로/이름
-   - `summary` (인덱스) 또는 `slug` (JSONL) → 세션 제목
 
-2. **JSONL 심화 파싱** (핵심 요청 추출):
-   - 세션 JSONL에서 `type: "user"` 메시지의 `content`를 수집
-   - IDE/시스템 메시지 제외: `<local-command-caveat>`, `<ide_selection>`, `<command-message>` 로 시작하는 것 필터링
-   - `content`가 list 타입인 경우 첫 번째 `text` 항목 추출
-   - 각 메시지 200자 제한으로 수집
-
-```python
-import json
-
-def extract_user_prompts(jsonl_path):
-    prompts = []
-    skip_prefixes = ["<local-command-caveat>", "<ide_selection>", "<ide_opened_file>",
-                     "<command-message>", "Caveat:", "[{'type': 'tool_result'"]
-    with open(jsonl_path) as f:
-        for line in f:
-            try:
-                obj = json.loads(line)
-                if obj.get("type") == "user" and not obj.get("isMeta"):
-                    content = obj.get("message", {}).get("content", "")
-                    if isinstance(content, list):
-                        for item in content:
-                            if isinstance(item, dict) and item.get("type") == "text":
-                                content = item.get("text", "")
-                                break
-                        else:
-                            continue
-                    if isinstance(content, str) and content.strip():
-                        text = content.strip()
-                        if not any(text.startswith(p) for p in skip_prefixes):
-                            prompts.append(text[:200])
-            except:
-                pass
-    return prompts
-```
+2. **사용자 발화 활용** (핵심 요청 추출):
+   - Phase 2가 반환한 `prompts` 배열(각 200자)을 그대로 쓴다. **JSONL을 다시 읽지 않는다.**
+   - `prompts`에서 실제 지시에 해당하는 것을 골라 "핵심 요청" 목록으로 정리
+   - 전체 흐름을 읽고 "작업 내용" 서술문 작성
+   - `promptCount`가 1~2이고 내용이 단순 확인성이면 "유의미하지 않은 세션"으로 분류해 개요에만 반영
 
 3. **프로젝트별/브랜치별 그룹핑**:
    - `project` (cwd의 마지막 경로)를 프로젝트명으로 사용
@@ -186,8 +197,8 @@ def extract_user_prompts(jsonl_path):
 
 ### 🔀 `branch-name`
 
-#### HH:MM - 세션 요약 제목
-- **메시지 수**: N
+#### HH:MM - 세션 요약 제목 (한국어)
+- **요청 수**: N
 - **소요 시간**: 약 N분
 
 **작업 내용**:
@@ -250,7 +261,7 @@ def extract_user_prompts(jsonl_path):
 
 | 도구 | 용도 |
 |------|------|
-| **Bash(python3)** | sessions-index.json 파싱, 날짜 필터링, JSONL 핵심 파싱 |
+| **Bash(python3)** | JSONL 단일 패스 파싱 (KST 변환, aiTitle 추출, 발화 카운트, 날짜/프로젝트 필터) |
 | **Bash(ls)** | Obsidian vault 폴더 존재 여부 확인 |
 | **Bash(mkdir)** | 필요 시 하위 폴더 생성 |
 | **Read** | JSONL 파일 부분 읽기 (보조) |
