@@ -42,7 +42,7 @@ allowed-tools: Bash(python3:*), Bash(ls:*), Bash(mkdir:*), Read, Write, Glob
 
 ### Phase 2: 세션 데이터 수집 (JSONL 단일 소스)
 
-**`sessions-index.json`은 사용하지 않는다.** 실측 결과 현재 JSONL 세션 178개 중 인덱스에 등록된 것이 0개다(인덱스는 과거 세션만 보관). 제목은 인덱스의 `summary`가 아니라 JSONL의 `aiTitle`에서 얻는다.
+**`sessions-index.json`은 사용하지 않는다.** 이 인덱스는 과거 세션만 보관하고 현재 세션을 등록하지 않는다. 제목은 인덱스의 `summary`가 아니라 JSONL의 `aiTitle`에서 얻는다.
 
 Bash에서 python3 인라인 스크립트로 모든 JSONL을 **한 번만** 읽어 메타데이터·제목·사용자 발화를 동시에 추출한다.
 
@@ -266,7 +266,7 @@ print(json.dumps({"sessions": results, "unreadable": failed}, ensure_ascii=False
 | **Bash(python3)** | JSONL 단일 패스 파싱 (KST 변환, aiTitle 추출, 발화 카운트, 날짜/프로젝트 필터) |
 | **Bash(ls)** | Obsidian vault 폴더 존재 여부 확인 |
 | **Bash(mkdir)** | 필요 시 하위 폴더 생성 |
-| **Read** | JSONL 파일 부분 읽기 (보조) |
+| **Read** | 기존 노트 확인 (JSONL은 Phase 2 결과만 사용) |
 | **Write** | Obsidian 마크다운 노트 파일 생성 |
 | **Glob** | 기존 노트 파일 검색 (관련 노트 링크용) |
 
@@ -285,12 +285,6 @@ print(json.dumps({"sessions": results, "unreadable": failed}, ensure_ascii=False
 - 외부 API 호출
 - `.obsidian/` 설정 파일 수정
 - 코드 변경
-
-## CRITICAL BOUNDARIES
-
-**DOCUMENTATION ONLY - NO CODE CHANGES**
-
-이 커맨드는 문서 생성만 수행합니다. 코드 변경, git 조작, 테스트 실행 등은 절대 수행하지 않습니다.
 
 **Output**: Obsidian vault에 마크다운 노트 파일 생성
 
