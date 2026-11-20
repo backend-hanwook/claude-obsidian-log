@@ -20,8 +20,9 @@ allowed-tools: Bash(python3:*), Bash(ls:*), Bash(mkdir:*), Read, Write, Glob
 ## 설정
 
 - **Obsidian Vault 경로**: `/Users/kimhanwook/Documents/Obsidian Value`
-- **저장 폴더**: `agent-work/daily/`
+- **저장 폴더**: `/Users/kimhanwook/Documents/Obsidian Value/agent-work/daily/` (절대경로 고정, 워크트리 아님)
 - **파일명 형식**: `YYYY-MM-DD (Claude 작업 로그).md`
+- **주간 요약 저장 폴더**: `/Users/kimhanwook/Documents/Obsidian Value/agent-work/weekly/` (일별 로그와 폴더가 다름. 없으면 생성)
 - **주간 요약 형식**: `YYYY-WXX 주간 Claude 요약.md`
 - **세션 데이터 경로**: `~/.claude/projects/*/*.jsonl`
 - **타임존**: 모든 날짜/시각은 KST(UTC+9). JSONL 타임스탬프는 UTC이므로 변환 필요
@@ -167,7 +168,8 @@ print(json.dumps({"sessions": results, "unreadable": failed}, ensure_ascii=False
 
 ### Phase 4: Obsidian 노트 생성
 
-1. **저장 경로 확인**: `agent-work/daily/` 폴더 존재 여부 확인
+1. **저장 경로 확인**: 일별 로그는 `/Users/kimhanwook/Documents/Obsidian Value/agent-work/daily/`, 주간 요약(`--week` 또는 주간 범위)은 `/Users/kimhanwook/Documents/Obsidian Value/agent-work/weekly/` 폴더 존재 여부 확인
+   - **반드시 이 절대경로에 쓴다.** 현재 작업 디렉토리가 Orca 워크트리(`~/orca/workspaces/...`)여도 그쪽에 쓰면 안 된다. 워크트리는 실행 후 삭제되므로 노트가 사라진다.
 2. **파일명 결정**: `YYYY-MM-DD (Claude 작업 로그).md`
 3. **기존 파일 확인**: 같은 이름의 파일이 있으면 사용자에게 덮어쓸지 물어보기
 4. **노트 내용 생성**: 아래 템플릿에 따라 작성
@@ -272,7 +274,7 @@ print(json.dumps({"sessions": results, "unreadable": failed}, ensure_ascii=False
 
 **Will:**
 - Claude Code 세션 히스토리를 읽고 분석
-- Obsidian vault `agent-work/daily/` 폴더에 마크다운 노트 생성
+- Obsidian vault `agent-work/daily/` 폴더에 일별 로그, `agent-work/weekly/` 폴더에 주간 요약 노트 생성
 - 한국어와 영어 혼합 사용 (사용자 스타일)
 - 프로젝트/브랜치별 그룹핑 요약
 
@@ -295,5 +297,5 @@ print(json.dumps({"sessions": results, "unreadable": failed}, ensure_ascii=False
 **Completion Criteria**:
 1. 대상 날짜의 모든 세션이 분석됨
 2. 프로젝트/브랜치별로 그룹핑된 노트 생성됨
-3. `agent-work/daily/` 폴더에 파일 저장 완료
+3. `agent-work/daily/`(일별) 또는 `agent-work/weekly/`(주간) 폴더에 파일 저장 완료
 4. 생성된 파일 경로와 통계 출력
