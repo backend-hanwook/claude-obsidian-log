@@ -7,3 +7,8 @@
 !commands/
 commands/*
 !commands/obsidian-log.md
+
+# 수집 스크립트. 커맨드가 이 파일을 실행하므로 함께 추적한다
+!scripts/
+scripts/*
+!scripts/obsidian-log-collect.py

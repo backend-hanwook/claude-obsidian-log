@@ -1,11 +1,11 @@
 ---
-description: "Claude Code 작업 세션을 Obsidian 노트로 요약 정리"
+description: "Claude Code·Hermes 작업 대화를 Obsidian 노트로 요약 정리"
 allowed-tools: Bash(python3:*), Bash(ls:*), Bash(mkdir:*), Read, Write, Glob
 ---
 
-# /obsidian-log - Claude Code 작업 로그를 Obsidian에 기록
+# /obsidian-log - Claude Code·Hermes 작업 로그를 Obsidian에 기록
 
-> Claude Code 세션 히스토리를 분석하여 Obsidian 노트로 자동 정리합니다.
+> Claude Code와 Hermes의 대화 기록을 분석하여 Obsidian 노트로 자동 정리합니다.
 
 ## 사용법
 
@@ -24,146 +24,64 @@ allowed-tools: Bash(python3:*), Bash(ls:*), Bash(mkdir:*), Read, Write, Glob
 - **파일명 형식**: `YYYY-MM-DD (Claude 작업 로그).md`
 - **주간 요약 저장 폴더**: `/Users/kimhanwook/Documents/Obsidian Value/agent-work/weekly/` (일별 로그와 폴더가 다름. 없으면 생성)
 - **주간 요약 형식**: `YYYY-WXX 주간 Claude 요약.md`
-- **세션 데이터 경로**: `~/.claude/projects/*/*.jsonl`
-- **타임존**: 모든 날짜/시각은 KST(UTC+9). JSONL 타임스탬프는 UTC이므로 변환 필요
+- **수집 스크립트**: `~/.claude/scripts/obsidian-log-collect.py` (읽기 전용)
+- **대화 데이터**: Claude Code `~/.claude/projects/*/*.jsonl`, Hermes `~/.hermes/state.db`
+- **타임존**: 모든 날짜/시각은 KST(UTC+9). 변환은 스크립트가 한다
 
 ## Behavioral Flow
 
 ### Phase 1: 인자 파싱 및 대상 날짜 결정
 
-**대상 날짜는 KST 기준으로 결정한다.** JSONL 타임스탬프는 UTC이므로 Phase 2에서 변환 후 비교한다.
+**대상 날짜는 KST 기준으로 결정한다.**
 
 1. 사용자 입력에서 옵션 파싱:
    - 인자 없음 → 어제 날짜
    - `--date YYYY-MM-DD` → 특정 날짜
    - `--range YYYY-MM-DD YYYY-MM-DD` → 날짜 범위
    - `--week` → 이번 주 월~일
-   - `--project 프로젝트명` → projectPath/cwd에 해당 문자열 포함 세션만 필터
+   - `--project 프로젝트명` → 작업 경로나 제목에 해당 문자열이 든 세션만 필터
 
-### Phase 2: 세션 데이터 수집 (JSONL 단일 소스)
+### Phase 2: 세션 데이터 수집
 
-**`sessions-index.json`은 사용하지 않는다.** 이 인덱스는 과거 세션만 보관하고 현재 세션을 등록하지 않는다. 제목은 인덱스의 `summary`가 아니라 JSONL의 `aiTitle`에서 얻는다.
+수집은 스크립트로만 한다. 인라인 파이썬을 새로 짜거나 JSONL·DB를 직접 열지 않는다.
 
-Bash에서 python3 인라인 스크립트로 모든 JSONL을 **한 번만** 읽어 메타데이터·제목·사용자 발화를 동시에 추출한다.
-
-#### 반드시 지킬 규칙
-
-- **날짜(KST)**: 타임스탬프는 UTC(`...Z`). `[:10]`으로 자르면 안 된다. KST(UTC+9)로 변환 후 날짜를 비교한다. 안 그러면 새벽 0~9시 KST 세션이 전날로 분류된다.
-- **제목**: `type: "ai-title"` 레코드의 `aiTitle` 필드가 진짜 제목(약 78% 존재). **`slug`는 쓰지 않는다** — 첫 user 레코드에 없고, 있어도 `melodic-pondering-ullman` 같은 랜덤 코드네임이다. `aiTitle`이 없으면 첫 실제 프롬프트로 대체한다.
-- **발화 수**: `type: "user"` 레코드에는 tool_result가 섞여 있다(표본 90개 중 86개가 tool_result). `content` 안에 `type: "text"` 블록이 있는 것만 사용자 발화로 센다.
-- **노이즈 제거**: 시스템이 끼워넣은 태그 블록(`<local-command-caveat>`, `<command-name>`, `<local-command-stdout>`, `<system-reminder>`, `<ide_selection>` …)을 정규식으로 통째 제거하고 **남은 실제 발화만** 쓴다. 프리픽스 목록 방식은 새 태그가 생길 때마다 뚫리므로 쓰지 않는다. 태그만 있고 남는 게 없으면 그 메시지는 발화로 세지 않는다.
-- **서브에이전트 제외**: `isSidechain: true` 레코드는 사용자 발화가 아니다.
-- **예외 처리**: 깨진 줄 하나로 세션 전체를 버리지 않는다. 줄 단위로만 건너뛰고, 읽기 실패한 파일 수는 `unreadable`로 보고한다.
-
-```python
-import json, glob, os, re
-from datetime import datetime, timedelta, timezone
-
-KST = timezone(timedelta(hours=9))
-
-# <local-command-caveat>, <command-name>, <local-command-stdout>, <system-reminder>,
-# <ide_selection> 등 시스템이 끼워넣은 태그 블록을 통째로 제거한다.
-# 프리픽스 목록을 늘리는 대신 태그 자체를 지우므로 새 태그가 생겨도 자동 대응된다.
-TAG_BLOCK = re.compile(r"<([a-z][a-z0-9_-]*)>.*?</\1>", re.S)
-
-target_dates = ["YYYY-MM-DD"]   # Phase 1에서 결정 (KST 기준)
-project_filter = None           # --project 옵션
-
-def kst(ts):
-    return datetime.fromisoformat(ts.replace("Z", "+00:00")).astimezone(KST)
-
-def clean(text):
-    """태그 블록 제거 후 남은 실제 사용자 발화. 남는 게 없으면 빈 문자열."""
-    return TAG_BLOCK.sub("", text).strip()
-
-results, failed = [], 0
-for path in glob.glob(os.path.expanduser("~/.claude/projects/*/*.jsonl")):
-    first = last = ai_title = None
-    prompts = []
-    try:
-        with open(path) as f:
-            for line in f:
-                try:
-                    obj = json.loads(line)
-                except json.JSONDecodeError:
-                    continue                                   # 줄 단위로만 건너뜀
-                if obj.get("aiTitle") and ai_title is None:
-                    ai_title = obj["aiTitle"]
-                if obj.get("type") != "user" or obj.get("isMeta") or obj.get("isSidechain"):
-                    continue
-                content = obj.get("message", {}).get("content", "")
-                if isinstance(content, list):
-                    content = next((i.get("text", "") for i in content
-                                    if isinstance(i, dict) and i.get("type") == "text"), "")
-                if not isinstance(content, str):
-                    continue                                   # tool_result 등 제외
-                body = clean(content)
-                if not body:
-                    continue                                   # 시스템 태그뿐인 메시지 제외
-                if first is None:
-                    first = obj
-                last = obj
-                prompts.append(body[:200])
-    except OSError:
-        failed += 1
-        continue
-
-    if not first:
-        continue
-    start = kst(first["timestamp"])
-    if start.strftime("%Y-%m-%d") not in target_dates:
-        continue
-    cwd = first.get("cwd", "")
-    if project_filter and project_filter not in cwd:
-        continue
-    end = kst(last["timestamp"])
-
-    results.append({
-        "jsonl_path": path,
-        "sessionId": first.get("sessionId"),
-        "date": start.strftime("%Y-%m-%d"),
-        "startKST": start.strftime("%H:%M"),
-        "endKST": end.strftime("%H:%M"),
-        # --resume으로 며칠 뒤 이어붙인 세션은 소요 시간이 무의미하다 → None 처리
-        "durationMin": (round((end - start).total_seconds() / 60)
-                        if end.date() == start.date() else None),
-        "resumedLater": end.date() != start.date(),
-        "endDate": end.strftime("%Y-%m-%d"),
-        "cwd": cwd,
-        "project": cwd.split("/")[-1],
-        "gitBranch": first.get("gitBranch", ""),
-        "aiTitle": ai_title,                  # 영어가 많음 → 노트에는 한국어로 재작성
-        "firstPrompt": prompts[0][:100],
-        "promptCount": len(prompts),          # 실제 사용자 발화 수
-        "prompts": prompts,
-    })
-
-results.sort(key=lambda x: (x["date"], x["startKST"]))
-print(json.dumps({"sessions": results, "unreadable": failed}, ensure_ascii=False, indent=2))
+```bash
+python3 ~/.claude/scripts/obsidian-log-collect.py 2026-12-30 --out ~/.claude/cache/obsidian-log.json
+python3 ~/.claude/scripts/obsidian-log-collect.py 2026-12-25 2026-12-27 --out ~/.claude/cache/obsidian-log.json   # 범위
 ```
 
-### Phase 3: 세션 내용 분석 (핵심 파싱)
+`--project <글자>`를 붙이면 경로나 제목으로 거른다. 화면에는 세션 목록만 나오므로, 이어서 Read로 `--out` 파일을 **끝까지** 읽는다(길면 나눠 읽는다).
 
-필터링된 각 세션에 대해:
+스크립트가 이미 처리하는 것:
+- **날짜는 발화 기준이다.** 며칠에 걸쳐 이어 쓰는 대화도 그날 말한 만큼 그날 항목으로 나온다.
+- Hermes의 압축 요약·완료 알림·되돌린 발화·중복 저장과, Claude Code의 tool_result·시스템 태그·서브에이전트를 뺀다.
+- Hermes 서브에이전트와 예약 실행(cron) 세션을 뺀다.
 
-1. **기본 메타데이터** (Phase 2에서 수집 완료):
-   - `sessionId` → 세션 식별자
-   - `aiTitle` → 세션 제목. **영어인 경우가 많으므로 그대로 쓰지 말고 노트에는 한국어 제목으로 재작성한다.** `null`이면 `firstPrompt`와 `prompts`를 근거로 제목을 직접 만든다
-   - `firstPrompt` → 첫 실제 요청 (시스템 노이즈 제거됨)
-   - `promptCount` → 사용자 발화 수 (tool_result 제외한 실제 요청 횟수)
-   - `startKST`/`endKST`/`durationMin` → 시작·종료 시각(KST)과 소요 시간
-   - `resumedLater` → `true`면 `claude --resume`으로 다른 날 이어붙인 세션. `durationMin`이 `null`이므로 "소요 시간" 줄 대신 `(N일 후 이어서 작업, ~ MM-DD)` 로 표기한다
-   - `gitBranch` → 작업 브랜치
-   - `cwd`/`project` → 프로젝트 경로/이름
+실행이 실패하거나 `warnings`가 비어 있지 않으면 노트에 그 내용을 적는다. 한쪽을 읽지 못했는데 "작업 없음"으로 쓰지 않는다.
 
-2. **사용자 발화 활용** (핵심 요청 추출):
-   - Phase 2가 반환한 `prompts` 배열(각 200자)을 그대로 쓴다. **JSONL을 다시 읽지 않는다.**
-   - `prompts`에서 실제 지시에 해당하는 것을 골라 "핵심 요청" 목록으로 정리
-   - 전체 흐름을 읽고 "작업 내용" 서술문 작성
-   - `promptCount`가 1~2이고 내용이 단순 확인성이면 "유의미하지 않은 세션"으로 분류해 개요에만 반영
+### Phase 3: 세션 내용 분석
 
-3. **프로젝트별/브랜치별 그룹핑**:
-   - `project` (cwd의 마지막 경로)를 프로젝트명으로 사용
+세션 항목의 필드:
+
+| 필드 | 뜻 |
+|---|---|
+| `tool` | `Claude Code` 또는 `Hermes` |
+| `role` | `user` 사용자가 직접 한 대화 / `worker` Hermes 리드가 지시서로 맡긴 작업자 / `auto` 모델 확인·아침 브리핑 |
+| `title` | 세션 제목. 영어면 한국어로 고쳐 쓰고, 없으면 발화로 만든다 |
+| `promptCount` | 그날의 사용자 발화 수 |
+| `turns` | 발화 목록. `at` 시각, `prompt` 발화(1000자), `choices` 질문 창에서 고른 답(있을 때만), `reply` 그 발화에 대한 마지막 답변(300자, 그날의 마지막 것만 900자). `reply`가 어디까지 끝났는지 보는 근거 |
+| `startKST`, `endKST` | 그날 첫 발화와 마지막 발화 시각. 작업 시간이 아니다 |
+| `continued` | 전날 이전에 시작해 이어진 대화 |
+| `cwd`, `project`, `gitBranch` | 작업 위치 |
+
+1. **제외**: `auto`는 노트에 쓰지 않는다. `auto`만 있는 날은 세션이 없는 날로 본다.
+2. **작업자 묶기**: `worker` 세션은 따로 늘어놓지 않고, 그 일을 맡긴 Hermes 대화와 한 작업으로 묶는다. 맡긴 대화를 찾지 못하면 그 프로젝트의 작업으로 쓴다.
+3. **결과 확인**: 완료 여부는 `reply`로 판단한다. 한 대화에 주제가 여럿이면 주제마다 마지막 `reply`를 본다. 부족하면 그 작업의 `agent-work/team/tasks/<slug>/STATE.md`를 읽는다. 발화만 보고 끝났다고 쓰지 않는다.
+4. **적지 않는 것**: 비밀번호·키·토큰, 소득·자산 같은 개인 수치. 이 볼트는 GitHub에 백업된다.
+5. **작은 대화**: 발화가 1~2개이고 단순 확인이면 한 줄로만 쓴다.
+
+6. **프로젝트별/브랜치별 그룹핑**:
+   - `project` (cwd의 마지막 경로)를 프로젝트명으로 사용. Hermes 대화는 폴더가 넓게 잡혀 있을 수 있으므로 제목과 발화로 정한다
    - 같은 프로젝트 + 같은 브랜치의 세션을 묶기
 
 ### Phase 4: Obsidian 노트 생성
@@ -186,10 +104,10 @@ print(json.dumps({"sessions": results, "unreadable": failed}, ensure_ascii=False
 ### 일별 로그
 
 ```markdown
-# YYYY-MM-DD Claude Code 작업 로그
+# YYYY-MM-DD 작업 로그
 
 ## 개요
-- **총 세션**: N개
+- **총 세션**: N개 (Hermes N, Claude Code N)
 - **프로젝트**: project1, project2
 - **시간대**: HH:MM ~ HH:MM (KST)
 
@@ -201,7 +119,7 @@ print(json.dumps({"sessions": results, "unreadable": failed}, ensure_ascii=False
 
 #### HH:MM - 세션 요약 제목 (한국어)
 - **요청 수**: N
-- **소요 시간**: 약 N분
+- **시각**: HH:MM ~ HH:MM (Hermes 또는 Claude Code)
 
 **작업 내용**:
 (세션 분석 결과를 바탕으로 Claude가 요약)
@@ -263,24 +181,24 @@ print(json.dumps({"sessions": results, "unreadable": failed}, ensure_ascii=False
 
 | 도구 | 용도 |
 |------|------|
-| **Bash(python3)** | JSONL 단일 패스 파싱 (KST 변환, aiTitle 추출, 발화 카운트, 날짜/프로젝트 필터) |
+| **Bash(python3)** | 수집 스크립트 실행 |
 | **Bash(ls)** | Obsidian vault 폴더 존재 여부 확인 |
 | **Bash(mkdir)** | 필요 시 하위 폴더 생성 |
-| **Read** | 기존 노트 확인 (JSONL은 Phase 2 결과만 사용) |
+| **Read** | 수집 결과 JSON, 팀 작업 상태 문서, 기존 노트 확인 |
 | **Write** | Obsidian 마크다운 노트 파일 생성 |
 | **Glob** | 기존 노트 파일 검색 (관련 노트 링크용) |
 
 ## Boundaries
 
 **Will:**
-- Claude Code 세션 히스토리를 읽고 분석
+- Claude Code와 Hermes 대화 기록을 읽고 분석
 - Obsidian vault `agent-work/daily/` 폴더에 일별 로그, `agent-work/weekly/` 폴더에 주간 요약 노트 생성
 - 한국어와 영어 혼합 사용 (사용자 스타일)
 - 프로젝트/브랜치별 그룹핑 요약
 
 **Will Not:**
 - 기존 Obsidian 노트 수정
-- 세션 JSONL 파일 수정/삭제
+- 세션 JSONL 파일·Hermes DB 수정/삭제
 - Git 명령어 실행 (커밋, 푸시 등)
 - 외부 API 호출
 - `.obsidian/` 설정 파일 수정
