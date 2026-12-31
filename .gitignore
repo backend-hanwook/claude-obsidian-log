@@ -12,3 +12,11 @@ commands/*
 !scripts/
 scripts/*
 !scripts/obsidian-log-collect.py
+
+# 레포 소개
+!README.md
+!.github/
+.github/*
+!.github/assets/
+.github/assets/*
+!.github/assets/note-*.png
